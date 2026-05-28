@@ -1,0 +1,13 @@
+.DS_Store
+node_modules
+.next
+dist
+build
+__pycache__
+*.pyc
+.env
+.env.local
+*.egg-info
+backend/.venv
+backend/data
+target-repo
