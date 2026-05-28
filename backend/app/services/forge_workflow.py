@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -58,8 +59,10 @@ class ForgeWorkflowService:
         intake_result = await subconscious_client.json_task(
             (
                 "You turn multimodal product requests into structured execution briefs. "
-                "Return valid JSON with keys: structured_brief, open_questions. "
-                "open_questions must be an array of objects with keys: question, reason."
+                "Return valid JSON with EXACTLY these keys: "
+                "structured_brief (a single string in markdown), "
+                "open_questions (an array of objects with string keys: question, reason). "
+                "Do NOT nest structured_brief as an object. It must be a string."
             ),
             self._brief_prompt(request, sources),
             {
@@ -67,12 +70,14 @@ class ForgeWorkflowService:
                 "open_questions": [question.model_dump() for question in self._open_questions(request, sources)],
             },
         )
-        brief.structured_brief = intake_result["structured_brief"]
-        brief.open_questions = [OpenQuestion(**item) for item in intake_result["open_questions"]]
+        brief.structured_brief = self._coerce_to_string(intake_result.get("structured_brief"))
+        brief.open_questions = self._coerce_open_questions(intake_result.get("open_questions"))
         self._mark(brief, "brief_intake", "completed", f"Structured brief created with {len(brief.open_questions)} open questions.")
 
+        # ---- Parallelize strategy + health-score (both depend only on the structured brief) ----
+        # Cuts initial parse latency roughly in half (~30s instead of ~50–60s).
         self._mark(brief, "strategy_analysis", "running", "Analyzing stakeholders, risks, and dependencies.")
-        strategy_result = await subconscious_client.json_task(
+        strategy_task = subconscious_client.json_task(
             (
                 "You are a product strategy analyst. Return valid JSON with keys: "
                 "strategy_summary, risks, stakeholders, dependencies. "
@@ -85,12 +90,21 @@ class ForgeWorkflowService:
                 "stakeholders": self._stakeholders(request),
                 "dependencies": self._dependencies(request),
             },
+            max_tokens=3000,
         )
-        brief.strategy_summary = strategy_result["strategy_summary"]
-        brief.risks = strategy_result["risks"]
-        brief.stakeholders = strategy_result["stakeholders"]
-        brief.dependencies = strategy_result["dependencies"]
+        score_task = self._compute_health_score(brief)
+        strategy_result, score_pair = await asyncio.gather(strategy_task, score_task)
+
+        brief.strategy_summary = self._coerce_to_string(strategy_result.get("strategy_summary"))
+        brief.risks = self._coerce_string_list(strategy_result.get("risks"))
+        brief.stakeholders = self._coerce_string_list(strategy_result.get("stakeholders"))
+        brief.dependencies = self._coerce_string_list(strategy_result.get("dependencies"))
         self._mark(brief, "strategy_analysis", "completed", "Strategy analysis captured for PM review.")
+
+        # Brief Health Score (the demo's red→green moment)
+        score, reason = score_pair
+        brief.health_score = score
+        brief.health_score_reason = reason
 
         brief.airtable_record_id = await airtable_service.sync_brief(brief)
         brief_store.save(brief)
@@ -107,9 +121,81 @@ class ForgeWorkflowService:
         brief.requester_name = approval.reviewer_name or brief.requester_name
         brief.status = "approved"
         self._mark(brief, "brief_intake", "completed", "Clarifications resolved and brief approved.")
+
+        # Re-score after answers — this is the climb.
+        score, reason = await self._compute_health_score(brief)
+        brief.health_score = score
+        brief.health_score_reason = reason
+
         brief.airtable_record_id = await airtable_service.sync_brief(brief)
         brief_store.save(brief)
         return brief
+
+    async def _compute_health_score(self, brief: ForgeBriefRecord) -> tuple[int, str]:
+        """Score the brief 0–100 on readiness to drive engineering.
+
+        Deducts for vague deadlines, missing metrics, unclear scope, blank
+        answers, etc. Returns (score, one-sentence reasoning). The reasoning
+        is shown in the UI tooltip and helps PMs improve the brief.
+        """
+        unanswered = sum(1 for q in brief.open_questions if not (q.answer or "").strip())
+        answered_block = "\n".join(
+            f"- Q: {q.question}\n  A: {q.answer or '(unanswered)'}" for q in brief.open_questions
+        ) or "(no open questions)"
+
+        system_prompt = (
+            "You are the Brief Health Scorer. Score a product brief from 0 to 100 on its "
+            "readiness to drive an engineering project. Return ONLY valid JSON with keys: "
+            "score (integer 0-100) and reason (one short sentence).\n\n"
+            "RUBRIC — deduct from 100:\n"
+            "- Missing or vague deadline: -10\n"
+            "- No success metric: -10\n"
+            "- Stakeholders unclear: -10\n"
+            "- Scope boundaries unclear: -15\n"
+            "- No platform/stack constraint: -5\n"
+            "- No customer segment named: -10\n"
+            "- Open questions left blank: -20 (only if blank questions exist)\n"
+            "Floor 0, ceiling 100. Be honest, not flattering."
+        )
+        user_prompt = (
+            f"BRIEF TITLE: {brief.title}\n"
+            f"STRUCTURED BRIEF:\n{brief.structured_brief}\n\n"
+            f"OPEN QUESTIONS & ANSWERS:\n{answered_block}\n\n"
+            f"UNANSWERED QUESTION COUNT: {unanswered}"
+        )
+
+        # Deterministic fallback — used when Subconscious is unset OR returns bad JSON.
+        # Approximates the rubric so the demo still produces the red→green moment.
+        fallback_score = 100
+        fallback_notes: list[str] = []
+        if not brief.structured_brief.strip():
+            fallback_score -= 30
+            fallback_notes.append("brief is empty")
+        if unanswered > 0:
+            fallback_score -= 20
+            fallback_notes.append(f"{unanswered} open questions unanswered")
+        if "deadline" not in brief.structured_brief.lower() and "by " not in brief.structured_brief.lower():
+            fallback_score -= 10
+            fallback_notes.append("no explicit deadline")
+        if "metric" not in brief.structured_brief.lower() and "target" not in brief.structured_brief.lower():
+            fallback_score -= 10
+            fallback_notes.append("no success metric")
+        fallback_score = max(0, min(100, fallback_score))
+        fallback_reason = ("; ".join(fallback_notes) or "brief looks clear").capitalize() + "."
+
+        result = await subconscious_client.json_task(
+            system_prompt,
+            user_prompt,
+            {"score": fallback_score, "reason": fallback_reason},
+            max_tokens=2000,
+        )
+        try:
+            score = int(result.get("score", fallback_score))
+        except (TypeError, ValueError):
+            score = fallback_score
+        score = max(0, min(100, score))
+        reason = str(result.get("reason") or fallback_reason).strip() or fallback_reason
+        return score, reason
 
     async def generate_tasks(self, brief_id: str) -> tuple[ForgeBriefRecord, list[ForgeTaskRecord], list[ForgeFidelityGoalRecord]]:
         brief = brief_store.load(brief_id)
@@ -119,14 +205,24 @@ class ForgeWorkflowService:
         self._mark(brief, "task_breakdown", "running", "Breaking approved brief into execution tasks.")
         task_result = await subconscious_client.json_task(
             (
-                "You break approved briefs into execution-ready tasks. "
-                "Return valid JSON with key tasks, where tasks is an array of objects with keys: "
-                "title, summary, acceptance_criteria. acceptance_criteria must be an array of strings."
+                "You are a senior tech lead breaking a product brief into shippable engineering tasks. "
+                "Generate 4 to 8 SPECIFIC, DISTINCT tasks. Every task must:\n"
+                "- Have a unique, concrete title (e.g. 'Implement multi-item cart subtotal + quantity editing', "
+                "not 'Finalize scope').\n"
+                "- Have a SUMMARY of 2-4 sentences describing exactly what gets built and why, grounded in the brief.\n"
+                "- Have 3-5 specific acceptance criteria written as 'Given X, when Y, then Z'.\n"
+                "- Cover a DIFFERENT slice of the brief — no two tasks should overlap in scope.\n"
+                "- Reference the brief's risks and answered open questions in the summary where relevant.\n\n"
+                "Do NOT generate generic boilerplate tasks like 'Finalize scope' or 'Create checkpoints'. "
+                "Every task is something a developer could open and start building today.\n\n"
+                "Return ONLY valid JSON: { \"tasks\": [ { title, summary, acceptance_criteria } ] } — "
+                "acceptance_criteria is an array of strings."
             ),
             self._task_prompt(brief),
             {"tasks": self._task_blueprints(brief)},
+            max_tokens=5000,
         )
-        task_blueprints = task_result["tasks"]
+        task_blueprints = self._coerce_task_blueprints(task_result.get("tasks"))
         tasks: list[ForgeTaskRecord] = []
         now = datetime.now(UTC)
         for blueprint in task_blueprints:
@@ -190,9 +286,10 @@ class ForgeWorkflowService:
         self._mark(brief, "jira_sync", "running", "Creating Jira issues for generated tasks.")
         jira_results: list[JiraTicket] = []
         for task in tasks:
+            description = self._build_jira_description(brief, task, goals)
             jira_ticket = await jira_service.create_ticket(
                 summary=task.title,
-                description=f"{task.summary}\n\nAcceptance Criteria:\n" + "\n".join(f"- {item}" for item in task.acceptance_criteria),
+                description=description,
             )
             task.jira_ticket_key = jira_ticket.key
             task.jira_url = jira_ticket.url
@@ -562,12 +659,143 @@ class ForgeWorkflowService:
             f"Acceptance Criteria:\n{criteria}"
         )
 
+    def _build_jira_description(
+        self,
+        brief: ForgeBriefRecord,
+        task: ForgeTaskRecord,
+        goals: list[ForgeFidelityGoalRecord],
+    ) -> str:
+        """Compose a per-ticket Jira description that's unique to this task.
+
+        Each ticket includes:
+          - This task's own summary (already different per task — the LLM
+            produced it for *this* slice of the brief).
+          - This task's acceptance criteria.
+          - The fidelity goals this task should satisfy (subset, not all).
+          - The risks from the brief that touch this work.
+          - A back-link to the parent brief context so engineers can trace
+            why this ticket exists.
+
+        Boilerplate is kept minimal so the ticket reads as a distinct,
+        actionable spec — not a copy-pasted footer.
+        """
+        # Try to find the goals most relevant to THIS task by title overlap.
+        task_words = {w.lower() for w in task.title.split() if len(w) > 3}
+        relevant_goals: list[ForgeFidelityGoalRecord] = []
+        for goal in goals:
+            goal_words = {w.lower() for w in goal.statement.split() if len(w) > 3}
+            if task_words & goal_words:
+                relevant_goals.append(goal)
+
+        # Pick risks that share a keyword with the task title or summary.
+        haystack = (task.title + " " + task.summary).lower()
+        relevant_risks = [r for r in brief.risks if any(w.lower() in haystack for w in r.split() if len(w) > 4)]
+        if not relevant_risks and brief.risks:
+            relevant_risks = brief.risks[:1]  # at least one for context
+
+        parts: list[str] = []
+        if task.summary:
+            parts.append(task.summary.strip())
+
+        if task.acceptance_criteria:
+            parts.append("Acceptance criteria:")
+            parts.extend(f"  • {ac}" for ac in task.acceptance_criteria)
+
+        if relevant_goals:
+            parts.append("Original goals this addresses:")
+            parts.extend(f"  • {g.statement}" for g in relevant_goals[:3])
+
+        if relevant_risks:
+            parts.append("Risks to design against:")
+            parts.extend(f"  • {r}" for r in relevant_risks[:3])
+
+        # Pull a short context snippet from the brief (first 400 chars after the title)
+        brief_snippet = brief.structured_brief.strip()
+        if brief_snippet:
+            # Skip the first heading line if present, keep it short.
+            stripped = brief_snippet[:600]
+            parts.append("Brief context:")
+            parts.append(stripped + ("…" if len(brief_snippet) > 600 else ""))
+
+        parts.append(f"Source: ousia.sh brief {brief.brief_id} · requester {brief.requester_name or 'unknown'}")
+        return "\n\n".join(parts)
+
     def _mark(self, brief: ForgeBriefRecord, stage_name: str, status: str, summary: str) -> None:
         for stage in brief.stage_log:
             if stage.name == stage_name:
                 stage.status = status
                 stage.summary = summary
                 break
+
+    # ----- LLM output sanitizers ------------------------------------------
+    # The TIM model is creative with shapes. Coerce defensively so a malformed
+    # response never crashes the pipeline.
+
+    @staticmethod
+    def _coerce_to_string(value) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (dict, list)):
+            try:
+                import json as _json
+                return _json.dumps(value, indent=2, ensure_ascii=False)
+            except Exception:
+                return str(value)
+        return str(value)
+
+    @classmethod
+    def _coerce_string_list(cls, value) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return [cls._coerce_to_string(item) for item in value if item is not None]
+        if isinstance(value, str):
+            return [value]
+        return [cls._coerce_to_string(value)]
+
+    @classmethod
+    def _coerce_task_blueprints(cls, value) -> list[dict]:
+        """Normalize the LLM's task array into a clean list of dicts.
+
+        Accepts: array of dicts with title/summary/acceptance_criteria (with
+        variant keys), or arrays of strings (treated as titles). Anything
+        unusable is dropped rather than crashing the workflow.
+        """
+        if not isinstance(value, list):
+            return []
+        out: list[dict] = []
+        for item in value:
+            if isinstance(item, dict):
+                title = cls._coerce_to_string(item.get("title") or item.get("name") or "").strip()
+                if not title:
+                    continue
+                summary = cls._coerce_to_string(
+                    item.get("summary") or item.get("description") or item.get("details") or ""
+                ).strip()
+                ac_raw = item.get("acceptance_criteria") or item.get("acceptance") or []
+                ac = cls._coerce_string_list(ac_raw)
+                out.append({"title": title[:200], "summary": summary, "acceptance_criteria": ac})
+            elif isinstance(item, str) and item.strip():
+                out.append({"title": item.strip()[:200], "summary": "", "acceptance_criteria": []})
+        return out
+
+    @classmethod
+    def _coerce_open_questions(cls, value) -> list[OpenQuestion]:
+        if not value or not isinstance(value, list):
+            return []
+        out: list[OpenQuestion] = []
+        for item in value:
+            if isinstance(item, dict):
+                q = cls._coerce_to_string(item.get("question") or item.get("q") or item.get("text"))
+                r = cls._coerce_to_string(item.get("reason") or item.get("why") or "")
+                a = item.get("answer")
+                if q:
+                    out.append(OpenQuestion(question=q, reason=r, answer=a if isinstance(a, str) else None))
+            elif isinstance(item, str) and item.strip():
+                out.append(OpenQuestion(question=item.strip(), reason=""))
+        return out
 
 
 forge_workflow_service = ForgeWorkflowService()

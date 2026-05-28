@@ -142,6 +142,8 @@ class ForgeBriefRecord(BaseModel):
     task_ids: list[str] = Field(default_factory=list)
     fidelity_goal_ids: list[str] = Field(default_factory=list)
     stage_log: list[AgentStage] = Field(default_factory=list)
+    health_score: int | None = None
+    health_score_reason: str = ""
     created_at: datetime
     updated_at: datetime
 
