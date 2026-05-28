@@ -39,6 +39,8 @@ export type ForgeBrief = {
   task_ids: string[];
   fidelity_goal_ids: string[];
   stage_log: AgentStage[];
+  health_score?: number | null;
+  health_score_reason?: string | null;
   created_at: string;
   updated_at: string;
 };
