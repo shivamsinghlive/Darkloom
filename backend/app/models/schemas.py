@@ -79,8 +79,10 @@ ForgeBriefStatus = Literal[
     "tasks_generated",
     "plans_ready",
     "in_progress",
+    "code_generated",
+    "qa_complete",
 ]
-ForgeTaskStatus = Literal["draft", "ready", "planned", "in_review", "implemented", "tested"]
+ForgeTaskStatus = Literal["draft", "ready", "planned", "in_review", "implemented", "tested", "qa_failed"]
 FieldType = Literal["singleLineText", "longText", "singleSelect", "multipleSelects", "link", "number", "url", "checkbox"]
 
 
@@ -156,6 +158,10 @@ class ForgeTaskRecord(BaseModel):
     jira_ticket_key: str | None = None
     jira_url: str | None = None
     linked_goal_ids: list[str] = Field(default_factory=list)
+    code_changes: list[CodeChange] = Field(default_factory=list)
+    applied_files: list[str] = Field(default_factory=list)
+    test_status: Literal["not_run", "passed", "failed"] = "not_run"
+    test_results: str = ""
     created_at: datetime
     updated_at: datetime
 

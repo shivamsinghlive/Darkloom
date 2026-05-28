@@ -148,3 +148,25 @@ async def update_forge_task_plan(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Task not found") from exc
     return ForgeBriefBundleResponse(brief=brief, tasks=tasks, fidelity_goals=goals)
+
+
+@router.post("/forge/briefs/{brief_id}/codegen", response_model=ForgeBriefBundleResponse)
+async def generate_forge_code(brief_id: str) -> ForgeBriefBundleResponse:
+    try:
+        brief, tasks, goals = await forge_workflow_service.generate_code(brief_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Brief not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ForgeBriefBundleResponse(brief=brief, tasks=tasks, fidelity_goals=goals)
+
+
+@router.post("/forge/briefs/{brief_id}/qa", response_model=ForgeBriefBundleResponse)
+async def run_forge_qa(brief_id: str) -> ForgeBriefBundleResponse:
+    try:
+        brief, tasks, goals = await forge_workflow_service.run_qa(brief_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Brief not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ForgeBriefBundleResponse(brief=brief, tasks=tasks, fidelity_goals=goals)

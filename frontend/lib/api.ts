@@ -72,3 +72,17 @@ export async function reviewForgeTaskPlan(taskId: string, implementationPlan: st
   });
   return unwrap<ForgeBundle>(response, "Failed to save reviewed implementation plan");
 }
+
+export async function generateForgeCode(briefId: string): Promise<ForgeBundle> {
+  const response = await fetch(`${apiBase}/forge/briefs/${briefId}/codegen`, {
+    method: "POST"
+  });
+  return unwrap<ForgeBundle>(response, "Failed to generate code");
+}
+
+export async function runForgeQa(briefId: string): Promise<ForgeBundle> {
+  const response = await fetch(`${apiBase}/forge/briefs/${briefId}/qa`, {
+    method: "POST"
+  });
+  return unwrap<ForgeBundle>(response, "Failed to run QA validation");
+}

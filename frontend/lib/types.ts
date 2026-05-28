@@ -55,6 +55,15 @@ export type ForgeTask = {
   jira_ticket_key?: string | null;
   jira_url?: string | null;
   linked_goal_ids: string[];
+  code_changes: Array<{
+    path: string;
+    action: "create" | "update" | "append";
+    content: string;
+    summary: string;
+  }>;
+  applied_files: string[];
+  test_status: "not_run" | "passed" | "failed";
+  test_results: string;
   created_at: string;
   updated_at: string;
 };

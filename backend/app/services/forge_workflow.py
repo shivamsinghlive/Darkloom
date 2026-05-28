@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
+from app.core.config import settings
 from app.models.schemas import (
     AgentStage,
     ForgeApproveBriefRequest,
@@ -16,6 +18,9 @@ from app.models.schemas import (
     OpenQuestion,
 )
 from app.services.airtable import airtable_service
+from app.services.code_workspace import code_workspace_service
+from app.services.forge_codegen import forge_codegen_service
+from app.services.forge_qa import forge_qa_service
 from app.services.forge_storage import brief_store, goal_store, task_store
 from app.services.jira import jira_service
 from app.services.subconscious import subconscious_client
@@ -234,6 +239,57 @@ class ForgeWorkflowService:
             brief.airtable_record_id = await airtable_service.sync_brief(brief)
             brief_store.save(brief)
         return self.get_bundle(brief.brief_id)
+
+    async def generate_code(
+        self,
+        brief_id: str,
+    ) -> tuple[ForgeBriefRecord, list[ForgeTaskRecord], list[ForgeFidelityGoalRecord]]:
+        brief, tasks, goals = self.get_bundle(brief_id)
+        if brief.status not in {"plans_ready", "in_progress", "code_generated", "qa_complete"}:
+            raise ValueError("Implementation plans must be ready before code generation.")
+
+        repo_path = Path(brief.repo_path or settings.target_repo_path)
+        self._mark(brief, "code_generation", "running", "Generating repo-aware code changes for approved tasks.")
+        changes_by_title = await forge_codegen_service.generate_for_tasks(brief, tasks, repo_path)
+        for task in tasks:
+            task.code_changes = changes_by_title.get(task.title, [])
+            task.applied_files = code_workspace_service.apply(repo_path, task.code_changes) if task.code_changes else []
+            task.status = "implemented"
+            task.airtable_record_id = await airtable_service.sync_task(task, brief.airtable_record_id)
+            task_store.save(task)
+        self._mark(brief, "code_generation", "completed", f"Applied generated code changes for {len(tasks)} tasks.")
+        brief.status = "code_generated"
+        brief.airtable_record_id = await airtable_service.sync_brief(brief)
+        brief_store.save(brief)
+        return brief, tasks, goals
+
+    async def run_qa(
+        self,
+        brief_id: str,
+    ) -> tuple[ForgeBriefRecord, list[ForgeTaskRecord], list[ForgeFidelityGoalRecord]]:
+        brief, tasks, goals = self.get_bundle(brief_id)
+        if brief.status not in {"code_generated", "qa_complete"}:
+            raise ValueError("Code generation must complete before QA validation.")
+
+        repo_path = Path(brief.repo_path or settings.target_repo_path)
+        self._mark(brief, "qa_validation", "running", "Running QA validation on the target repository.")
+        overall, results = forge_qa_service.run(repo_path)
+        for task in tasks:
+            task.test_status = overall
+            task.test_results = results
+            task.status = "tested" if overall == "passed" else "qa_failed"
+            task.airtable_record_id = await airtable_service.sync_task(task, brief.airtable_record_id)
+            task_store.save(task)
+        self._mark(
+            brief,
+            "qa_validation",
+            "completed" if overall == "passed" else "failed",
+            "QA validation passed." if overall == "passed" else "QA validation found failures or skipped commands.",
+        )
+        brief.status = "qa_complete"
+        brief.airtable_record_id = await airtable_service.sync_brief(brief)
+        brief_store.save(brief)
+        return brief, tasks, goals
 
     def _structured_brief(self, request: ForgeBriefCreateRequest, sources: list[IntakeSource]) -> str:
         attachments = ", ".join(source.name for source in sources) or "no attachments"

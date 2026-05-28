@@ -5,14 +5,26 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   approveForgeBrief,
   createForgeBrief,
+  generateForgeCode,
   generateForgePlans,
   generateForgeTasks,
   getForgeSchema,
+  runForgeQa,
   reviewForgeTaskPlan
 } from "@/lib/api";
 import { AirtableSchema, ForgeBundle } from "@/lib/types";
 
 const inputAccept = ".txt,.md,.pdf,.png,.jpg,.jpeg,.webp,.wav,.mp3,.m4a,.webm";
+
+type FeedStatus = "info" | "running" | "success" | "error";
+
+type FeedEntry = {
+  id: string;
+  actor: string;
+  message: string;
+  status: FeedStatus;
+  at: string;
+};
 
 export function IntakeForm() {
   const [schema, setSchema] = useState<AirtableSchema | null>(null);
@@ -30,8 +42,19 @@ export function IntakeForm() {
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [planEdits, setPlanEdits] = useState<Record<string, string>>({});
+  const [currentAgent, setCurrentAgent] = useState("idle");
+  const [feed, setFeed] = useState<FeedEntry[]>([
+    {
+      id: "boot",
+      actor: "system",
+      message: "Forge console online. Waiting for a new brief.",
+      status: "info",
+      at: new Date().toLocaleTimeString()
+    }
+  ]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<any>(null);
+  const stageKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     getForgeSchema()
@@ -52,12 +75,37 @@ export function IntakeForm() {
     if (bundle.brief.status === "approved") return "approve";
     if (bundle.brief.status === "tasks_generated") return "tasks";
     if (bundle.brief.status === "plans_ready" || bundle.brief.status === "in_progress") return "plans";
+    if (bundle.brief.status === "code_generated") return "codegen";
+    if (bundle.brief.status === "qa_complete") return "qa";
     return "intake";
   }, [bundle]);
 
   const descriptionValue = interimTranscript
     ? `${description}${description.trim() ? " " : ""}${interimTranscript}`.trim()
     : description;
+
+  function pushFeed(actor: string, messageText: string, status: FeedStatus = "info") {
+    setFeed((current) => [
+      {
+        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        actor,
+        message: messageText,
+        status,
+        at: new Date().toLocaleTimeString()
+      },
+      ...current
+    ]);
+  }
+
+  useEffect(() => {
+    if (!bundle) return;
+    bundle.brief.stage_log.forEach((stage) => {
+      const key = `${stage.name}:${stage.status}:${stage.summary}`;
+      if (stageKeysRef.current.has(key)) return;
+      stageKeysRef.current.add(key);
+      pushFeed(stage.name, stage.summary || `${stage.name} updated.`, stage.status === "failed" ? "error" : stage.status === "running" ? "running" : stage.status === "completed" ? "success" : "info");
+    });
+  }, [bundle]);
 
   async function submitBrief() {
     if (!title.trim() || !productArea.trim()) {
@@ -77,7 +125,10 @@ export function IntakeForm() {
     }
 
     setBusy(true);
+    setCurrentAgent("intake_agent");
     setMessage("");
+    pushFeed("intake_agent", "Collecting product input, attachments, and repo target.", "running");
+    pushFeed("strategy_agent", "Standing by to structure the brief and flag open questions.", "info");
     try {
       const created = await createForgeBrief(formData);
       setBundle(created);
@@ -87,9 +138,12 @@ export function IntakeForm() {
       });
       setAnswers(nextAnswers);
       setMessage("Forge brief created. Resolve the open questions before task generation.");
+      pushFeed("intake_agent", "Structured brief created and clarification gate opened.", "success");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Failed to create brief");
+      pushFeed("intake_agent", error instanceof Error ? error.message : "Failed to create brief", "error");
     } finally {
+      setCurrentAgent("idle");
       setBusy(false);
     }
   }
@@ -97,6 +151,8 @@ export function IntakeForm() {
   async function approveBrief() {
     if (!bundle) return;
     setBusy(true);
+    setCurrentAgent("pm_gate");
+    pushFeed("pm_gate", "Locking answers and approving the brief for task generation.", "running");
     try {
       const approved = await approveForgeBrief(
         bundle.brief.brief_id,
@@ -108,9 +164,12 @@ export function IntakeForm() {
       );
       setBundle(approved);
       setMessage("Brief approved. Forge can now generate linked tasks and fidelity goals.");
+      pushFeed("pm_gate", "Clarifications captured. Execution scope is now approved.", "success");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Approval failed");
+      pushFeed("pm_gate", error instanceof Error ? error.message : "Approval failed", "error");
     } finally {
+      setCurrentAgent("idle");
       setBusy(false);
     }
   }
@@ -118,13 +177,18 @@ export function IntakeForm() {
   async function generateTasks() {
     if (!bundle) return;
     setBusy(true);
+    setCurrentAgent("task_agent");
+    pushFeed("task_agent", "Breaking the approved brief into Airtable tasks and fidelity goals.", "running");
     try {
       const generated = await generateForgeTasks(bundle.brief.brief_id);
       setBundle(generated);
       setMessage("Tasks and fidelity goals generated. Ready for Jira sync and planning stages.");
+      pushFeed("task_agent", `Generated ${generated.tasks.length} tasks and ${generated.fidelity_goals.length} fidelity goals.`, "success");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Task generation failed");
+      pushFeed("task_agent", error instanceof Error ? error.message : "Task generation failed", "error");
     } finally {
+      setCurrentAgent("idle");
       setBusy(false);
     }
   }
@@ -132,6 +196,9 @@ export function IntakeForm() {
   async function generatePlans() {
     if (!bundle) return;
     setBusy(true);
+    setCurrentAgent("jira_planning_agents");
+    pushFeed("jira_agent", "Creating Jira tickets for approved execution tasks.", "running");
+    pushFeed("planning_agent", "Drafting implementation plans for each task.", "info");
     try {
       const generated = await generateForgePlans(bundle.brief.brief_id);
       setBundle(generated);
@@ -141,9 +208,13 @@ export function IntakeForm() {
       });
       setPlanEdits(nextEdits);
       setMessage("Jira sync completed and implementation plans are ready for review.");
+      pushFeed("jira_agent", `Synced ${generated.tasks.filter((task) => task.jira_ticket_key).length} Jira tickets.`, "success");
+      pushFeed("planning_agent", "Implementation plans are ready for inline review.", "success");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Plan generation failed");
+      pushFeed("planning_agent", error instanceof Error ? error.message : "Plan generation failed", "error");
     } finally {
+      setCurrentAgent("idle");
       setBusy(false);
     }
   }
@@ -151,13 +222,57 @@ export function IntakeForm() {
   async function savePlanReview(taskId: string) {
     const implementationPlan = planEdits[taskId] ?? "";
     setBusy(true);
+    setCurrentAgent("review_gate");
+    pushFeed("review_gate", `Saving reviewed implementation plan for ${taskId}.`, "running");
     try {
       const updated = await reviewForgeTaskPlan(taskId, implementationPlan);
       setBundle(updated);
       setMessage("Implementation plan saved back into Forge.");
+      pushFeed("review_gate", "Reviewed plan saved.", "success");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Failed to save plan");
+      pushFeed("review_gate", error instanceof Error ? error.message : "Failed to save plan", "error");
     } finally {
+      setCurrentAgent("idle");
+      setBusy(false);
+    }
+  }
+
+  async function generateCode() {
+    if (!bundle) return;
+    setBusy(true);
+    setCurrentAgent("codegen_agent");
+    pushFeed("codegen_agent", "Reading approved plans, repo context, and generating code changes.", "running");
+    pushFeed("workspace_agent", "Preparing the target repository for file writes.", "info");
+    try {
+      const updated = await generateForgeCode(bundle.brief.brief_id);
+      setBundle(updated);
+      setMessage("Code generation completed and changes were applied to the target repo.");
+      pushFeed("workspace_agent", "Code changes applied to the target repo.", "success");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Code generation failed");
+      pushFeed("workspace_agent", error instanceof Error ? error.message : "Code generation failed", "error");
+    } finally {
+      setCurrentAgent("idle");
+      setBusy(false);
+    }
+  }
+
+  async function runQa() {
+    if (!bundle) return;
+    setBusy(true);
+    setCurrentAgent("qa_agent");
+    pushFeed("qa_agent", "Running validation commands against the target repo.", "running");
+    try {
+      const updated = await runForgeQa(bundle.brief.brief_id);
+      setBundle(updated);
+      setMessage("QA validation finished. Review the test results below.");
+      pushFeed("qa_agent", "QA validation finished. Results captured per task.", "success");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "QA validation failed");
+      pushFeed("qa_agent", error instanceof Error ? error.message : "QA validation failed", "error");
+    } finally {
+      setCurrentAgent("idle");
       setBusy(false);
     }
   }
@@ -168,7 +283,7 @@ export function IntakeForm() {
   }
 
   function stopDictation() {
-    recognitionRef.current?.stop();
+      recognitionRef.current?.stop();
     setDictating(false);
     setInterimTranscript("");
     setMessage("Dictation stopped.");
@@ -208,6 +323,7 @@ export function IntakeForm() {
       recognition.onstart = () => {
         setDictating(true);
         setMessage("Dictation started. Speak now and Forge will type into the description field.");
+        pushFeed("dictation_agent", "Microphone connected. Streaming speech into the brief.", "running");
       };
       recognition.onresult = (event: any) => {
         let finalChunk = "";
@@ -228,12 +344,14 @@ export function IntakeForm() {
       recognition.onend = () => {
         setDictating(false);
         setInterimTranscript("");
+        pushFeed("dictation_agent", "Dictation stopped.", "info");
       };
       recognition.onerror = (event: any) => {
         const reason = event?.error ? ` (${event.error})` : "";
         setDictating(false);
         setInterimTranscript("");
         setMessage(`Dictation stopped unexpectedly${reason}.`);
+        pushFeed("dictation_agent", `Dictation stopped unexpectedly${reason}.`, "error");
       };
       recognitionRef.current = recognition;
       recognition.start();
@@ -277,8 +395,17 @@ export function IntakeForm() {
               <span>{currentStep}</span>
             </div>
 
+            <div className="terminal-block">
+              <div className="prompt-line">$ agent.status</div>
+              <p>current_agent: {currentAgent}</p>
+              <p>pipeline: {busy ? "running" : "idle"}</p>
+              <p>
+                repo_mode: {repoPath.trim() ? "user-specified target repo" : "default target repo / greenfield fallback"}
+              </p>
+            </div>
+
             <div className="stage-tracker">
-              {["intake", "clarify", "approve", "tasks", "plans"].map((step, index) => (
+              {["intake", "clarify", "approve", "tasks", "plans", "codegen", "qa"].map((step, index) => (
                 <div key={step} className={`tracker-node ${currentStep === step ? "tracker-node-active" : ""}`}>
                   <span>[{index + 1}]</span>
                   <span>{step}</span>
@@ -503,8 +630,77 @@ export function IntakeForm() {
                     ))}
                   </div>
                 </div>
+                <div className="button-row">
+                  <button disabled={busy} onClick={generateCode} type="button">
+                    {busy ? "generate_code()" : "generate_code_and_apply()"}
+                  </button>
+                </div>
               </div>
             ) : null}
+
+            {bundle && (bundle.brief.status === "code_generated" || bundle.brief.status === "qa_complete") ? (
+              <div className="form">
+                <div className="stage-block">
+                  <div className="prompt-line">$ code_generation.applied</div>
+                  <div className="stack">
+                    {bundle.tasks.map((task) => (
+                      <article className="card" key={task.task_id}>
+                        <div className="row">
+                          <strong>{task.title}</strong>
+                          <span className="badge">{task.status}</span>
+                        </div>
+                        <p>applied files: {task.applied_files.length}</p>
+                        <pre>{task.applied_files.join("\n") || "No applied files recorded."}</pre>
+                      </article>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="button-row">
+                  <button disabled={busy} onClick={runQa} type="button">
+                    {busy ? "run_qa_validation()" : "run_qa_validation()"}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {bundle && bundle.brief.status === "qa_complete" ? (
+              <div className="form">
+                <div className="stage-block">
+                  <div className="prompt-line">$ qa_validation.results</div>
+                  <div className="stack">
+                    {bundle.tasks.map((task) => (
+                      <article className="card" key={`${task.task_id}-qa`}>
+                        <div className="row">
+                          <strong>{task.title}</strong>
+                          <span className="badge">{task.test_status}</span>
+                        </div>
+                        <pre>{task.test_results || "No QA output captured."}</pre>
+                      </article>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </section>
+
+          <section className="panel panel-aside">
+            <div className="panel-header">
+              <span>execution_feed</span>
+              <span>{feed.length} event(s)</span>
+            </div>
+            <div className="stack compact-stack">
+              {feed.slice(0, 12).map((entry) => (
+                <article className="card" key={entry.id}>
+                  <div className="row">
+                    <strong>{entry.actor}</strong>
+                    <span className={`badge badge-${entry.status}`}>{entry.status}</span>
+                  </div>
+                  <p>{entry.message}</p>
+                  <small>{entry.at}</small>
+                </article>
+              ))}
+            </div>
           </section>
 
           <section className="panel panel-aside">

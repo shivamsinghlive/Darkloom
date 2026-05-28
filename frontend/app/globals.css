@@ -408,14 +408,25 @@ button:disabled {
   color: var(--warning);
 }
 
+.badge-info {
+  background: rgba(155, 92, 255, 0.14);
+  color: #cfb4ff;
+}
+
+.badge-success,
 .badge-completed {
   background: rgba(126, 255, 155, 0.14);
   color: var(--success);
 }
 
+.badge-error,
 .badge-failed {
   background: rgba(255, 123, 114, 0.12);
   color: var(--danger);
+}
+
+.card small {
+  color: var(--muted);
 }
 
 pre {
